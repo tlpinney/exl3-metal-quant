@@ -1,0 +1,28 @@
+Device: Apple M4 (maxThreadgroupMemory: 32768 B, recommendedWorkingSet: 11.84 GiB)
+
+=== Gate 1: Bit-Exactness Verification (Metal vs CPU Float16 Reference) ===
+  PASS K=1 cb=1 (mcg, dev-L2): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=2 cb=1 (mcg, dev-L2): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=3 cb=1 (mcg, dev-L2): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=4 cb=1 (mcg, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=5 cb=1 (mcg, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=6 cb=1 (mcg, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=7 cb=1 (mcg, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=8 cb=1 (mcg, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=1 cb=2 (mul1, dev-L2): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=2 cb=2 (mul1, dev-L2): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=3 cb=2 (mul1, dev-L2): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=4 cb=2 (mul1, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=5 cb=2 (mul1, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=6 cb=2 (mul1, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=7 cb=2 (mul1, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+  PASS K=8 cb=2 (mul1, tg-mem): 5/5 tiles bit-exact (idx_diff=0, max_w_diff=0.0)
+Gate 1 Summary: 80/80 tile cases passed, 0 kernel failures.
+
+=== Gate 2: 4,608-Tile Throughput Benchmark (matching exl3-fast-quant) ===
+  K=2 cb=mcg | 4,608 tiles |   639.50 ms |    7205.6 tiles/s | scratch 136.0 MiB
+  K=3 cb=mcg | 4,608 tiles |   639.99 ms |    7200.2 tiles/s | scratch 264.0 MiB
+  K=4 cb=mcg | 4,608 tiles |   650.81 ms |    7080.4 tiles/s | scratch 128.0 MiB
+  K=2 cb=mul1 | 4,608 tiles |  1038.97 ms |    4435.2 tiles/s | scratch 136.0 MiB
+  K=3 cb=mul1 | 4,608 tiles |   979.81 ms |    4703.0 tiles/s | scratch 264.0 MiB
+  K=4 cb=mul1 | 4,608 tiles |  1050.15 ms |    4388.0 tiles/s | scratch 128.0 MiB
