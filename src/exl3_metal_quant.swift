@@ -668,7 +668,7 @@ func shouldQuantize(_ meta: STTensorMeta) -> Bool {
     guard meta.shape.count == 2 else { return false }
     guard meta.dtype == "BF16" || meta.dtype == "F16" || meta.dtype == "F32" else { return false }
     let outF = meta.shape[0], inF = meta.shape[1]
-    guard outF >= 128 && inF >= 128 && (outF % 16 == 0) && (inF % 16 == 0) else { return false }
+    guard outF >= 128 && inF >= 128 && (outF % 128 == 0) && (inF % 128 == 0) else { return false }
     let lower = meta.name.lowercased()
     if !lower.hasSuffix(".weight") { return false }
     if lower.contains("embed") || lower.contains("lm_head") || lower.contains("norm") { return false }
