@@ -805,8 +805,9 @@ for f in allFiles where !f.hasSuffix(".safetensors") && !f.hasSuffix(".index.jso
             try updated.write(to: URL(fileURLWithPath: dst))
         }
     } else {
+        let resolvedSrc = URL(fileURLWithPath: src).resolvingSymlinksInPath().path
         try? fm.removeItem(atPath: dst)
-        try fm.copyItem(atPath: src, toPath: dst)
+        try fm.copyItem(atPath: resolvedSrc, toPath: dst)
     }
 }
 
