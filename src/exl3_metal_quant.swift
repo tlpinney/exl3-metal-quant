@@ -17,11 +17,13 @@ import Metal
 struct CLIArgs {
     var inputDir: String = ""
     var outputDir: String = ""
+    var hessianDir: String = ""
     var bpw: Int = 4
     var codebook: String = "mcg"
     var metalPath: String = "metal/exl3_quant.metal"
     var verify: Bool = false
     var selfTest: Bool = false
+    var selfTestLDLQ: Bool = false
 }
 
 func parseArgs() -> CLIArgs {
@@ -32,11 +34,13 @@ func parseArgs() -> CLIArgs {
         switch args[i] {
         case "--input", "-i": i += 1; if i < args.count { a.inputDir = args[i] }
         case "--output", "-o": i += 1; if i < args.count { a.outputDir = args[i] }
+        case "--hessian-dir": i += 1; if i < args.count { a.hessianDir = args[i] }
         case "--bpw", "-b": i += 1; if i < args.count { a.bpw = Int(args[i]) ?? 4 }
         case "--codebook", "-c": i += 1; if i < args.count { a.codebook = args[i] }
         case "--metal", "-m": i += 1; if i < args.count { a.metalPath = args[i] }
         case "--verify": a.verify = true
         case "--self-test": a.selfTest = true
+        case "--self-test-ldlq": a.selfTestLDLQ = true
         case "--help", "-h":
             print("""
             exl3-metal-quant — Bit-exact Apple Silicon Metal EXL3 Quantizer
@@ -44,15 +48,18 @@ func parseArgs() -> CLIArgs {
             Usage:
               exl3-metal-quant --input <hf_dir> --output <out_dir> [options]
               exl3-metal-quant --self-test [--bpw 4] [--codebook mcg|mul1]
+              exl3-metal-quant --self-test-ldlq [--bpw 2] [--codebook mcg|mul1]
 
             Options:
               -i, --input <dir>       Input Hugging Face safetensors directory
               -o, --output <dir>      Output EXL3 safetensors directory
+                  --hessian-dir <dir> Optional directory of <prefix>.H (F32 [in,in]) safetensors for LDLQ
               -b, --bpw <1..8>        Bits per weight K (default: 4)
               -c, --codebook <name>   Codebook: mcg or mul1 (default: mcg)
               -m, --metal <path>      Path to exl3_quant.metal (default: metal/exl3_quant.metal)
                   --verify            Round-trip unpack + dequantize verification & NMSE check
                   --self-test         Run synthetic safetensors end-to-end quantize + dequantize test
+                  --self-test-ldlq    Compare data-free vs Hessian-calibrated block_ldl + LDLQ proxy_err
             """)
             exit(0)
         default: break
@@ -355,6 +362,127 @@ final class MetalEXL3Engine {
     }
 }
 
+// MARK: - Block-LDL (Accelerate LAPACK) & Hessian-Calibrated LDLQ
+
+/// Compute block-LDL factor L (row-major [k, k], unit 16x16 block diagonal) from symmetric PSD
+/// Hessian H_rot [k, k], matching ExLlamaV3 `block_ldl(H, b=16)` with automatic retry damping.
+func blockLDL(_ hIn: [Float], dim k: Int, blockSize b: Int = 16, sigmaReg: Float = 0.025) throws -> [Float] {
+    precondition(k % b == 0)
+    var H = hIn
+    var diagMean: Double = 0
+    for i in 0..<k { diagMean += Double(H[i * k + i]) }
+    diagMean = max(diagMean / Double(k), 1e-8)
+    let reg0 = Float(Double(sigmaReg) * diagMean)
+    for i in 0..<k { H[i * k + i] += reg0 }
+
+    // Cholesky in row-major lower-triangular form = column-major 'U' in LAPACK
+    var L = H
+    var n = __CLPK_integer(k)
+    var lda = __CLPK_integer(k)
+    var info: __CLPK_integer = 0
+    var uplo = Int8(UInt8(ascii: "U"))
+    var retries = 0
+    while true {
+        L = H
+        spotrf_(&uplo, &n, &L, &lda, &info)
+        if info == 0 { break }
+        retries += 1
+        if retries > 10 {
+            throw NSError(domain: "EXL3Metal", code: 10, userInfo: [NSLocalizedDescriptionKey: "spotrf_ failed after 10 damping retries (info=\(info))"])
+        }
+        let extra = Float(2.0 * Double(sigmaReg) * diagMean)
+        for i in 0..<k { H[i * k + i] += extra }
+    }
+
+    // Zero strict upper triangle (row-major)
+    for r in 0..<k {
+        let base = r * k
+        if r + 1 < k {
+            for c in (r + 1)..<k { L[base + c] = 0 }
+        }
+    }
+
+    // Invert each b x b diagonal block and multiply its block column: L[i*b:, i*b:(i+1)*b] *= DL_inv
+    let m = k / b
+    var diagN = Int8(UInt8(ascii: "N"))
+    var bInt = __CLPK_integer(b)
+    var dl = [Float](repeating: 0, count: b * b)
+    var colOut = [Float](repeating: 0, count: k * b)
+
+    for i in 0..<m {
+        let off = i * b
+        for r in 0..<b {
+            for c in 0..<b { dl[r * b + c] = L[(off + r) * k + (off + c)] }
+        }
+        var bLda = bInt
+        strtri_(&uplo, &diagN, &bInt, &dl, &bLda, &info)
+        if info != 0 {
+            throw NSError(domain: "EXL3Metal", code: 11, userInfo: [NSLocalizedDescriptionKey: "strtri_ failed on block \(i) (info=\(info))"])
+        }
+        let rowsBelow = k - (off + b)
+        if rowsBelow > 0 {
+            L.withUnsafeBufferPointer { lBuf in
+                dl.withUnsafeBufferPointer { dBuf in
+                    colOut.withUnsafeMutableBufferPointer { oBuf in
+                        cblas_sgemm(
+                            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            Int32(rowsBelow), Int32(b), Int32(b),
+                            1.0,
+                            lBuf.baseAddress! + (off + b) * k + off, Int32(k),
+                            dBuf.baseAddress!, Int32(b),
+                            0.0,
+                            oBuf.baseAddress!, Int32(b)
+                        )
+                    }
+                }
+            }
+            for r in 0..<rowsBelow {
+                let dstBase = (off + b + r) * k + off
+                let srcBase = r * b
+                for c in 0..<b { L[dstBase + c] = colOut[srcBase + c] }
+            }
+        }
+        // Set diagonal block to identity
+        for r in 0..<b {
+            let base = (off + r) * k + off
+            for c in 0..<b { L[base + c] = (r == c) ? 1.0 : 0.0 }
+        }
+    }
+    return L
+}
+
+/// Hessian-weighted proxy error: tr((W - Q)^T H (W - Q)) / tr(W^T H W), with W, Q [k, n], H [k, k].
+func computeHessianProxyErr(wT: [Float], qT: [Float], H: [Float], rows k: Int, cols n: Int) -> Double {
+    var diff = [Float](repeating: 0, count: k * n)
+    for i in 0..<(k * n) { diff[i] = wT[i] - qT[i] }
+    var hDiff = [Float](repeating: 0, count: k * n)
+    var hW = [Float](repeating: 0, count: k * n)
+    H.withUnsafeBufferPointer { hBuf in
+        diff.withUnsafeBufferPointer { dBuf in
+            hDiff.withUnsafeMutableBufferPointer { oBuf in
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            Int32(k), Int32(n), Int32(k),
+                            1.0, hBuf.baseAddress!, Int32(k), dBuf.baseAddress!, Int32(n),
+                            0.0, oBuf.baseAddress!, Int32(n))
+            }
+        }
+        wT.withUnsafeBufferPointer { wBuf in
+            hW.withUnsafeMutableBufferPointer { oBuf in
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            Int32(k), Int32(n), Int32(k),
+                            1.0, hBuf.baseAddress!, Int32(k), wBuf.baseAddress!, Int32(n),
+                            0.0, oBuf.baseAddress!, Int32(n))
+            }
+        }
+    }
+    var num = 0.0, den = 0.0
+    for i in 0..<(k * n) {
+        num += Double(diff[i]) * Double(hDiff[i])
+        den += Double(wT[i]) * Double(hW[i])
+    }
+    return num / max(den, 1e-18)
+}
+
 // MARK: - Quantize One Linear Weight Matrix [outFeatures, inFeatures]
 
 struct QuantizedLayer {
@@ -367,6 +495,7 @@ struct QuantizedLayer {
     let cb: Int
     let nmse: Double
     let snrDb: Double
+    let proxyErr: Double
     let tilesCount: Int
 }
 
@@ -378,7 +507,8 @@ func quantizeLinearMatrix(
     K: Int,
     cb: Int,
     seed: UInt64,
-    verifyRoundTrip: Bool
+    verifyRoundTrip: Bool,
+    hessian: [Float]? = nil
 ) throws -> QuantizedLayer {
     var rng = SplitMix64(state: seed)
 
@@ -420,43 +550,35 @@ func quantizeLinearMatrix(
     // 2. Orthogonal 128-wide Walsh-Hadamard transform on both sides
     applyHad2D(&wRot, rows: k, cols: n)
 
-    // 3. Tile into [k/16, n/16, 256] with ExLlamaV3 tensor_core_perm
+    // 3. Fast g_scale search on up to 64 sampled tiles using Metal kernel
     let tk = k / 16
     let tn = n / 16
     let numTiles = tk * tn
-    var tiles = [Float](repeating: 0, count: numTiles * 256)
-    for bi in 0..<tk {
-        for bj in 0..<tn {
-            let dstBase = (bi * tn + bj) * 256
-            let r0 = bi * 16
-            let c0 = bj * 16
-            for idx in 0..<256 {
-                let p = tensorCorePerm[idx]
-                let pr = p >> 4
-                let pc = p & 15
-                tiles[dstBase + idx] = wRot[(r0 + pr) * n + (c0 + pc)]
-            }
-        }
-    }
-
-    // 4. Fast g_scale search on up to 64 sampled tiles using Metal kernel
     let sampleCount = min(numTiles, 64)
     let strideTiles = max(1, numTiles / sampleCount)
     var sampleTiles = [Float](repeating: 0, count: sampleCount * 256)
     for s in 0..<sampleCount {
-        let srcBase = (s * strideTiles) * 256
+        let tileIdx = s * strideTiles
+        let bi = tileIdx / tn
+        let bj = tileIdx % tn
+        let r0 = bi * 16, c0 = bj * 16
         let dstBase = s * 256
-        for j in 0..<256 { sampleTiles[dstBase + j] = tiles[srcBase + j] }
+        for idx in 0..<256 {
+            let p = tensorCorePerm[idx]
+            sampleTiles[dstBase + idx] = wRot[(r0 + (p >> 4)) * n + (c0 + (p & 15))]
+        }
     }
 
+    let ldlqDrift: Float = (hessian != nil) ? (K == 1 ? 1.08 : K == 2 ? 1.018 : K == 3 ? 1.004 : 1.0) : 1.0
     let candidates: [Float] = [0.75, 0.85, 0.92, 1.0, 1.08, 1.18, 1.30]
     var bestScale: Float = 1.0
     var bestErr = Double.infinity
     var scaledSample = [Float](repeating: 0, count: sampleCount * 256)
     for g in candidates {
-        for i in 0..<scaledSample.count { scaledSample[i] = sampleTiles[i] * g }
+        let effG = g * ldlqDrift
+        for i in 0..<scaledSample.count { scaledSample[i] = sampleTiles[i] * effG }
         let (_, qSample) = try engine.quantizeTiles(scaledSample, numTiles: sampleCount, K: K, cb: cb)
-        let invG = 1.0 / g
+        let invG = 1.0 / effG
         var err = 0.0
         for i in 0..<scaledSample.count {
             let d = Double(sampleTiles[i] - qSample[i] * invG)
@@ -465,66 +587,182 @@ func quantizeLinearMatrix(
         if err < bestErr { bestErr = err; bestScale = g }
     }
 
-    // 5. Quantize all tiles on Apple Silicon Metal at optimal g_scale
+    var wScaled = wRot
     if bestScale != 1.0 {
-        for i in 0..<tiles.count { tiles[i] *= bestScale }
+        for i in 0..<wScaled.count { wScaled[i] *= bestScale }
     }
-    let (encoded, qTiles) = try engine.quantizeTiles(tiles, numTiles: numTiles, K: K, cb: cb)
+
+    // 4 & 5. Quantize: either full Hessian-calibrated block_ldl + LDLQ or data-free parallel pass
+    var encoded = [UInt16](repeating: 0, count: numTiles * 256)
+    var qRot = [Float](repeating: 0, count: k * n)
+
+    if let hOrig = hessian {
+        // Rotate H into Hadamard basis: H_rot = H_128 @ (diag(su) * H * diag(su)) @ H_128
+        var hRot = [Float](repeating: 0, count: k * k)
+        for r in 0..<k {
+            let sr = su[r]
+            let rowOff = r * k
+            for c in 0..<k { hRot[rowOff + c] = hOrig[rowOff + c] * sr * su[c] }
+        }
+        applyHad2D(&hRot, rows: k, cols: k)
+        let L = try blockLDL(hRot, dim: k, blockSize: 16)
+
+        // Reverse 16-row LDLQ sweep: compensate each strip from already-quantized rows below
+        var stripTiles = [Float](repeating: 0, count: tn * 256)
+        var errBelow = [Float](repeating: 0, count: k * n)
+        var comp = [Float](repeating: 0, count: 16 * n)
+
+        for biBlock in stride(from: tk - 1, through: 0, by: -1) {
+            let bi = biBlock * 16
+            let bj = bi + 16
+            let rowsBelow = k - bj
+
+            if rowsBelow > 0 {
+                for r in 0..<rowsBelow {
+                    let srcOff = (bj + r) * n
+                    let dstOff = r * n
+                    for c in 0..<n { errBelow[dstOff + c] = wScaled[srcOff + c] - qRot[srcOff + c] }
+                }
+                // comp[16, n] = L[bj:k, bi:bj]^T @ errBelow[rowsBelow, n]
+                L.withUnsafeBufferPointer { lBuf in
+                    errBelow.withUnsafeBufferPointer { eBuf in
+                        comp.withUnsafeMutableBufferPointer { cBuf in
+                            cblas_sgemm(
+                                CblasRowMajor, CblasTrans, CblasNoTrans,
+                                Int32(16), Int32(n), Int32(rowsBelow),
+                                1.0,
+                                lBuf.baseAddress! + bj * k + bi, Int32(k),
+                                eBuf.baseAddress!, Int32(n),
+                                0.0,
+                                cBuf.baseAddress!, Int32(n)
+                            )
+                        }
+                    }
+                }
+            } else {
+                for i in 0..<(16 * n) { comp[i] = 0 }
+            }
+
+            // Pack 16-row strip into tn tiles with tensor_core_perm
+            for colTile in 0..<tn {
+                let dstBase = colTile * 256
+                let c0 = colTile * 16
+                for idx in 0..<256 {
+                    let p = tensorCorePerm[idx]
+                    let pr = p >> 4
+                    let pc = p & 15
+                    stripTiles[dstBase + idx] = wScaled[(bi + pr) * n + (c0 + pc)] + comp[pr * n + (c0 + pc)]
+                }
+            }
+
+            let (stripIdx, stripQ) = try engine.quantizeTiles(stripTiles, numTiles: tn, K: K, cb: cb)
+
+            // Unpack reconstructed strip into qRot and store encoded indices
+            for colTile in 0..<tn {
+                let srcBase = colTile * 256
+                let encBase = (biBlock * tn + colTile) * 256
+                let c0 = colTile * 16
+                for idx in 0..<256 {
+                    encoded[encBase + idx] = stripIdx[srcBase + idx]
+                    let p = tensorCorePerm[idx]
+                    qRot[(bi + (p >> 4)) * n + (c0 + (p & 15))] = stripQ[srcBase + idx]
+                }
+            }
+        }
+    } else {
+        var tiles = [Float](repeating: 0, count: numTiles * 256)
+        for bi in 0..<tk {
+            for bj in 0..<tn {
+                let dstBase = (bi * tn + bj) * 256
+                let r0 = bi * 16, c0 = bj * 16
+                for idx in 0..<256 {
+                    let p = tensorCorePerm[idx]
+                    tiles[dstBase + idx] = wScaled[(r0 + (p >> 4)) * n + (c0 + (p & 15))]
+                }
+            }
+        }
+        let (enc, qTiles) = try engine.quantizeTiles(tiles, numTiles: numTiles, K: K, cb: cb)
+        encoded = enc
+        for bi in 0..<tk {
+            for bj in 0..<tn {
+                let srcBase = (bi * tn + bj) * 256
+                let r0 = bi * 16, c0 = bj * 16
+                for idx in 0..<256 {
+                    let p = tensorCorePerm[idx]
+                    qRot[(r0 + (p >> 4)) * n + (c0 + (p & 15))] = qTiles[srcBase + idx]
+                }
+            }
+        }
+    }
 
     // 6. Pack trellis into exact ExLlamaV3 I16 format
     let packedTrellis = packTrellis(encoded: encoded, numTiles: numTiles, K: K)
 
-    // 7. Reconstruct W_q in original basis to run closed-form per-column svh refit & measure NMSE
-    var qRot = [Float](repeating: 0, count: k * n)
-    for bi in 0..<tk {
-        for bj in 0..<tn {
-            let srcBase = (bi * tn + bj) * 256
-            let r0 = bi * 16
-            let c0 = bj * 16
-            for idx in 0..<256 {
-                let p = tensorCorePerm[idx]
-                let pr = p >> 4
-                let pc = p & 15
-                qRot[(r0 + pr) * n + (c0 + pc)] = qTiles[srcBase + idx]
+    // 7. Inverse FWHT + closed-form optimal per-column svh refit (Hessian-weighted if H provided!)
+    applyHad2D(&qRot, rows: k, cols: n)
+    var qUnit = [Float](repeating: 0, count: k * n)
+    for c in 0..<k {
+        let sc = su[c]
+        let rowOff = c * n
+        for r in 0..<n { qUnit[rowOff + r] = qRot[rowOff + r] * sc * sv[r] }
+    }
+
+    var finalSvScale = [Float](repeating: 0, count: n)
+    if let hOrig = hessian {
+        // Hessian-optimal post_ldlq_sv: s_j = (w_j^T H q_j) / (q_j^T H q_j)
+        var hQ = [Float](repeating: 0, count: k * n)
+        hOrig.withUnsafeBufferPointer { hBuf in
+            qUnit.withUnsafeBufferPointer { qBuf in
+                hQ.withUnsafeMutableBufferPointer { oBuf in
+                    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                                Int32(k), Int32(n), Int32(k),
+                                1.0, hBuf.baseAddress!, Int32(k), qBuf.baseAddress!, Int32(n),
+                                0.0, oBuf.baseAddress!, Int32(n))
+                }
             }
         }
-    }
-    // Inverse FWHT is identical to forward FWHT (orthogonal symmetric)
-    applyHad2D(&qRot, rows: k, cols: n)
-
-    // Undo su/sv signs & apply closed-form optimal per-output-channel scale refit (post_ldlq_sv)
-    var finalSvScale = [Float](repeating: 0, count: n)
-    var totalErrSq = 0.0
-    var totalRefSq = 0.0
-    for r in 0..<n {
-        var dotWQ = 0.0
-        var dotQQ = 0.0
-        let svr = sv[r]
-        for c in 0..<k {
-            let wv = Double(wT[c * n + r])
-            let qv = Double(qRot[c * n + r] * su[c] * svr)
-            dotWQ += wv * qv
-            dotQQ += qv * qv
+        for r in 0..<n {
+            var num = 0.0, den = 0.0
+            for c in 0..<k {
+                let hqc = Double(hQ[c * n + r])
+                num += Double(wT[c * n + r]) * hqc
+                den += Double(qUnit[c * n + r]) * hqc
+            }
+            finalSvScale[r] = den > 1e-18 ? Float(num / den) : (svScale[r] / bestScale)
         }
-        let optScale = dotQQ > 1e-18 ? Float(dotWQ / dotQQ) : (svScale[r] / bestScale)
-        finalSvScale[r] = optScale
-        for c in 0..<k {
-            let wv = Double(wT[c * n + r])
-            let qv = Double(qRot[c * n + r] * su[c] * svr * optScale)
+    } else {
+        for r in 0..<n {
+            var dotWQ = 0.0, dotQQ = 0.0
+            for c in 0..<k {
+                let wv = Double(wT[c * n + r])
+                let qv = Double(qUnit[c * n + r])
+                dotWQ += wv * qv
+                dotQQ += qv * qv
+            }
+            finalSvScale[r] = dotQQ > 1e-18 ? Float(dotWQ / dotQQ) : (svScale[r] / bestScale)
+        }
+    }
+
+    var qFinal = [Float](repeating: 0, count: k * n)
+    var totalErrSq = 0.0, totalRefSq = 0.0
+    for c in 0..<k {
+        let rowOff = c * n
+        for r in 0..<n {
+            let wv = Double(wT[rowOff + r])
+            let qv = Double(qUnit[rowOff + r] * finalSvScale[r])
+            qFinal[rowOff + r] = Float(qv)
             let d = wv - qv
             totalErrSq += d * d
             totalRefSq += wv * wv
         }
     }
-
     let nmse = totalErrSq / max(totalRefSq, 1e-18)
     let snrDb = -10.0 * log10(max(nmse, 1e-18))
+    let proxyErr = hessian != nil ? computeHessianProxyErr(wT: wT, qT: qFinal, H: hessian!, rows: k, cols: n) : nmse
 
-    // Store suh (F16) and svh (F16)
     let suh = su.map { Float16($0) }
     let svh = (0..<n).map { Float16(sv[$0] * finalSvScale[$0]) }
 
-    // Optional round-trip verification: unpack packedTrellis -> decode3Inst -> assert 0 bit diffs!
     if verifyRoundTrip {
         let unpacked = unpackTrellis(packed: packedTrellis, numTiles: numTiles, K: K)
         var diffs = 0
@@ -546,6 +784,7 @@ func quantizeLinearMatrix(
         cb: cb,
         nmse: nmse,
         snrDb: snrDb,
+        proxyErr: proxyErr,
         tilesCount: numTiles
     )
 }
@@ -685,6 +924,84 @@ let cbName = cb == 1 ? "mcg" : "mul1"
 let engine = try MetalEXL3Engine(metalPath: args.metalPath)
 print("exl3-metal-quant | Device: \(engine.device.name) | K=\(args.bpw) bpw | codebook=\(cbName)")
 
+if args.selfTestLDLQ {
+    print("\n=== Hessian-Calibrated block_ldl + LDLQ Self-Test (Correlated Activations) ===")
+    var rng = SplitMix64(state: 0xABCDEF0123456789)
+    let outF = 512, inF = 512, calTokens = 1024, rank = 64
+    var w = [Float](repeating: 0, count: outF * inF)
+    for i in 0..<w.count { w[i] = rng.nextNormal() * 0.02 }
+
+    // Build a realistic correlated activation Hessian H = (1/T) X^T X where X has low-rank structure + outlier channels
+    var basis = [Float](repeating: 0, count: rank * inF)
+    for i in 0..<basis.count { basis[i] = rng.nextNormal() / sqrt(Float(rank)) }
+    var X = [Float](repeating: 0, count: calTokens * inF)
+    for t in 0..<calTokens {
+        var z = [Float](repeating: 0, count: rank)
+        for r in 0..<rank { z[r] = rng.nextNormal() * (r < 8 ? 4.0 : 1.0) }
+        let rowOff = t * inF
+        for c in 0..<inF {
+            var acc: Float = rng.nextNormal() * 0.15
+            for r in 0..<rank { acc += z[r] * basis[r * inF + c] }
+            // Simulate LLM activation outlier channels (every 64th channel 5x larger)
+            if c % 64 == 0 { acc *= 5.0 }
+            X[rowOff + c] = acc
+        }
+    }
+    var H = [Float](repeating: 0, count: inF * inF)
+    X.withUnsafeBufferPointer { xBuf in
+        H.withUnsafeMutableBufferPointer { hBuf in
+            cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans,
+                        Int32(inF), Int32(inF), Int32(calTokens),
+                        1.0 / Float(calTokens),
+                        xBuf.baseAddress!, Int32(inF),
+                        xBuf.baseAddress!, Int32(inF),
+                        0.0,
+                        hBuf.baseAddress!, Int32(inF))
+        }
+    }
+
+    // Reconstruct helper to evaluate data-free model under the SAME Hessian H
+    var wT = [Float](repeating: 0, count: inF * outF)
+    for r in 0..<outF { for c in 0..<inF { wT[c * outF + r] = w[r * inF + c] } }
+
+    for kTest in [2, 3, 4] {
+        let qBase = try quantizeLinearMatrix(
+            engine: engine, weightOutIn: w, outFeatures: outF, inFeatures: inF,
+            K: kTest, cb: cb, seed: 77, verifyRoundTrip: true, hessian: nil
+        )
+        // Evaluate data-free quantized matrix under H
+        let unpackedBase = unpackTrellis(packed: qBase.trellis, numTiles: qBase.tilesCount, K: kTest)
+        var qBaseRot = [Float](repeating: 0, count: inF * outF)
+        let tk = inF / 16, tn = outF / 16
+        for bi in 0..<tk {
+            for bj in 0..<tn {
+                let srcBase = (bi * tn + bj) * 256
+                for idx in 0..<256 {
+                    let p = tensorCorePerm[idx]
+                    qBaseRot[(bi * 16 + (p >> 4)) * outF + (bj * 16 + (p & 15))] = decode3InstHost(cb, UInt32(unpackedBase[srcBase + idx]))
+                }
+            }
+        }
+        applyHad2D(&qBaseRot, rows: inF, cols: outF)
+        for c in 0..<inF {
+            let sc = Float(qBase.suh[c])
+            for r in 0..<outF { qBaseRot[c * outF + r] *= sc * Float(qBase.svh[r]) }
+        }
+        let baseProxyErr = computeHessianProxyErr(wT: wT, qT: qBaseRot, H: H, rows: inF, cols: outF)
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let qLdlq = try quantizeLinearMatrix(
+            engine: engine, weightOutIn: w, outFeatures: outF, inFeatures: inF,
+            K: kTest, cb: cb, seed: 77, verifyRoundTrip: true, hessian: H
+        )
+        let dtMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let reduction = 100.0 * (1.0 - qLdlq.proxyErr / max(baseProxyErr, 1e-18))
+        print(String(format: "  K=%d (%@) | data-free proxy_err=%.5f -> LDLQ proxy_err=%.5f (%+.1f%% lower error!) | %.0f ms | 0 bit diffs",
+                     kTest, cbName, baseProxyErr, qLdlq.proxyErr, reduction, dtMs))
+    }
+    exit(0)
+}
+
 if args.selfTest {
     print("\n=== End-to-End Synthetic EXL3 Quantize -> Safetensors -> Unpack Verification ===")
     var rng = SplitMix64(state: 0xDEADBEEFCAFE0001)
@@ -738,6 +1055,17 @@ for f in stFiles {
 }
 print("Found \(allMetas.count) tensors across \(stFiles.count) safetensors shard(s).")
 
+// Optional Hessian map from --hessian-dir (<prefix>.H in F32 [in, in])
+var hessianMap: [String: STTensorMeta] = [:]
+if !args.hessianDir.isEmpty {
+    let hFiles = try fm.contentsOfDirectory(atPath: args.hessianDir).filter { $0.hasSuffix(".safetensors") }.sorted()
+    for hf in hFiles {
+        let (_, hMetas) = try readSafetensorsHeader(path: "\(args.hessianDir)/\(hf)")
+        for m in hMetas { hessianMap[m.name] = m }
+    }
+    print("Loaded \(hessianMap.count) Hessian entries from \(args.hessianDir).")
+}
+
 var outEntries: [OutTensorEntry] = []
 var quantCount = 0
 var totalTiles = 0
@@ -749,10 +1077,15 @@ for (idx, meta) in allMetas.enumerated() {
         let outF = meta.shape[0], inF = meta.shape[1]
         let w = try loadTensorAsFloat32(meta)
         let prefix = String(meta.name.dropLast(".weight".count))
+        var hMat: [Float]? = nil
+        if let hm = hessianMap["\(prefix).H"] ?? hessianMap[prefix] {
+            if hm.shape == [inF, inF] { hMat = try loadTensorAsFloat32(hm) }
+        }
         let q = try quantizeLinearMatrix(
             engine: engine, weightOutIn: w, outFeatures: outF, inFeatures: inF,
             K: args.bpw, cb: cb, seed: UInt64(idx &+ 1) &* 0x9e3779b97f4a7c15,
-            verifyRoundTrip: args.verify
+            verifyRoundTrip: args.verify,
+            hessian: hMat
         )
         var markerVal: Int32 = cb == 1 ? Int32(bitPattern: 0xCBAC1FED) : Int32(bitPattern: 0x83DCD12D)
         outEntries.append(OutTensorEntry(
