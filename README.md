@@ -32,7 +32,11 @@ At **~7,200 tiles/s** (`1.84M weights/s`) on a base **16 GB M4 Mac mini**, trell
 - **4-wide `half2` branchless `select()`** + **skip dead pass-1 `temp_edges` writes** + **parallel `backward()` decode** + **`argmin_cost()` off-by-1 fix**.
 - **Strict IEEE-754 fp16 parity:** Compiled with `MTLCompileOptions.mathMode = .safe` so `half + half` in `mcg` never silently promotes to `float32`.
 - **Standard ExLlamaV3 output:** Uses exact ExLlamaV3 `tensor_core_perm`, 128-wide orthogonal Walsh-Hadamard transform, `g_scale` search, closed-form per-column `svh` refitting, and exact 16-span MSB-first + `SWAP16` `pack_trellis` into standard `.safetensors` (`trellis`, `suh`, `svh`, `mcg`/`mul1`).
-- **v0.1 scope note:** v0.1 runs data-free (`H = I`, no calibration forward pass yet), which yields strong quality at `K = 4` bpw (`Qwen2.5-0.5B`: 168 layers / 1,397,760 tiles quantized in 375 s on M3, mean `NMSE = 0.00461` / `23.36 dB` SNR, `0` pack/unpack diffs, `432 MB` output). Layer Hessian capture (`H = X^T X`) + `block_ldl` LDLQ error feedback for `K = 2–3` bpw is planned for v0.2.
+- **End-to-end checkpoint verification (`Qwen2.5-0.5B` → 4-bit EXL3 `mcg`):**
+  - **16 GB M4 Mac mini:** 168 layers (`1,397,760` tiles) quantized in **`281.9 s`** (`2.70 GiB` max RSS / `3.61 GiB` peak footprint, `0` swaps, `432 MB` output vs `942 MB` BF16).
+  - **Apple M3:** **`375.1 s`**, identical results across M3 and M4.
+  - **Independent `LinearEXL3.forward(x)` verifier (`exl3-verify-checkpoint`):** **`168/168` layers passed** (`mean cos = 0.997662`, `min cos = 0.996707`, `max relL2 = 0.08111`, `0` pack/unpack diffs).
+- **v0.1 scope note:** v0.1 runs data-free (`H = I`, no calibration forward pass yet), which yields strong quality at `K = 4` bpw (`~23.4 dB` SNR). Layer Hessian capture (`H = X^T X`) + `block_ldl` LDLQ error feedback for `K = 2–3` bpw is planned for v0.2.
 
 ---
 
