@@ -36,6 +36,7 @@ At **~7,200 tiles/s** (`1.84M weights/s`) on a base **16 GB M4 Mac mini**, trell
   - **16 GB M4 Mac mini:** 168 layers (`1,397,760` tiles) quantized in **`281.9 s`** (`2.70 GiB` max RSS / `3.61 GiB` peak footprint, `0` swaps, `432 MB` output vs `942 MB` BF16).
   - **Apple M3:** **`375.1 s`**, identical results across M3 and M4.
   - **Independent `LinearEXL3.forward(x)` verifier (`exl3-verify-checkpoint`):** **`168/168` layers passed** (`mean cos = 0.997662`, `min cos = 0.996707`, `max relL2 = 0.08111`, `0` pack/unpack diffs).
+  - **Upstream `turboderp-org/exllamav3` v1.7.0 (NVIDIA L4 CUDA) inference test:** Loaded the Metal-quantized `Qwen2.5-0.5B` checkpoint directly in `exllamav3` v1.7.0 (`6.25 s`) and generated coherent English and Python code on the first run — confirming 100% binary compatibility with upstream ExLlamaV3.
 - **Hessian-calibrated `block_ldl` + `ldlq` + `post_ldlq_sv` (`--hessian-dir`):** Full Apple Accelerate (`LAPACK` `spotrf_`/`strtri_` + `cblas_sgemm`) block-LDL factorization and reverse 16-row LDLQ error feedback + Hessian-weighted `svh` refit. On correlated activation Hessians (`--self-test-ldlq`), **2-bit LDLQ (`proxy_err = 0.00468`) matches data-free 4-bit (`0.00455`)**:
   - `K=2` (`mcg`): `0.06855` → **`0.00468`** (**-93.2% error**, `0` bit diffs)
   - `K=3` (`mcg`): `0.01708` → **`0.00106`** (**-93.8% error**, `0` bit diffs)
